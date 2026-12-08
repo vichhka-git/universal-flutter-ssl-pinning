@@ -1,30 +1,25 @@
 # universal-flutter-ssl-pinning
 
-Reverse-engineers `libflutter.so` with PyGhidra to locate the SSL certificate verification function, then emits ready-to-use bypass scripts for both **Frida** and **Renef**.
-
-## How it works
-
-1. PyGhidra loads `libflutter.so` headlessly and scans all defined strings for `ssl_client`
-2. Cross-references from that string are resolved to their containing functions
-3. Each function is decompiled to get an accurate parameter count
-4. The 3-parameter function is selected — this is `ssl_crypto_x509_session_verify_cert_chain`
-5. Its RVA is baked into:
-   - A **Frida** script (`flutter_ssl_pinning.js`) that patches the return value to `ptr(1)` (SSL_VERIFY_OK) at runtime
-   - A **Renef** script (`flutter_ssl_pinning.lua`) that uses `Memory.patch` to overwrite the function entry with `MOV X0, #1 ; RET` (ARM64)
+Locates BoringSSL's `ssl_crypto_x509_session_verify_cert_chain` in stripped or unstripped `libflutter.so` (or directly from an `.apk`) and generates **Frida** (`.js`) and **Renef** (`.lua`) SSL pinning bypass scripts.
 
 ## Requirements
 
-- [Ghidra](https://ghidra-sre.org/) — `brew install ghidra`
-- [pyghidra](https://github.com/NationalSecurityAgency/ghidra/tree/master/GhidraBridge) — `pip install pyghidra`
-- **Frida** — `pip install frida-tools`  *or*  **Renef** — [renef.io](https://renef.io)
-
-> Set `GHIDRA_INSTALL_DIR` in your environment, or pass `--ghidra-install-dir`.
+- **Python 3.9+** (zero third-party dependencies required for native ELF analysis of Android `libflutter.so` / `.apk`)
+- **Frida** — `pip install frida-tools` *or* **Renef** — [renef.io](https://renef.io)
+- *(Optional, only for `--backend ghidra`)* [Ghidra](https://ghidra-sre.org/) (`brew install ghidra`) + [pyghidra](https://github.com/NationalSecurityAgency/ghidra/tree/master/GhidraBridge) (`pip install pyghidra`)
 
 ## Usage
 
 ```bash
-# Analyse libflutter.so and generate both scripts
+# Analyse libflutter.so (fast native ELF backend, < 1s) and generate both scripts
 python3 flutter_ssl_pinning.py libflutter.so
+
+# Or pass an .apk directly (extracts lib/arm64-v8a/libflutter.so by default)
+python3 flutter_ssl_pinning.py app.apk
+python3 flutter_ssl_pinning.py app.apk --abi armeabi-v7a
+
+# Print discovered candidate and structural evidence without writing files
+python3 flutter_ssl_pinning.py libflutter.so --print-only -v
 
 # Run with Frida
 frida -U -f com.example.app -l flutter_ssl_pinning.js
@@ -37,45 +32,36 @@ renef -s com.example.app -l flutter_ssl_pinning.lua
 
 | Argument | Default | Description |
 |---|---|---|
-| `binary` | *(required)* | Path to `libflutter.so` |
+| `binary` | *(required)* | Path to `libflutter.so` or an `.apk` containing `libflutter.so` |
 | `output` | `flutter_ssl_pinning` | Output base name (generates `<name>.js` and `<name>.lua`) |
 | `--module` | `libflutter.so` | Module name in target process |
-| `--ghidra-install-dir` | auto | Ghidra installation directory |
-| `-v`, `--verbose` | off | Show PyGhidra/Ghidra output and Python tracebacks |
-| `--debug-report [PATH]` | off | Write environment, binary hash, timing, and analysis counters to JSON |
-| `--keep-project` | off | Keep the unique temporary Ghidra project for manual inspection |
+| `--backend` | `auto` | Analysis backend: `auto` (native ELF first, PyGhidra fallback), `elf`, or `ghidra` |
+| `--abi` | `arm64-v8a` | ABI to extract when input is an `.apk` (`arm64-v8a`, `armeabi-v7a`, `x86_64`) |
+| `--print-only` | off | Print candidates and diagnostics without writing `.js`/`.lua` files |
+| `--ghidra-install-dir` | auto | Ghidra installation directory (selects PyGhidra backend unless `--backend elf`) |
+| `-v`, `--verbose` | off | Show rejected xrefs, PyGhidra/Ghidra output, and Python tracebacks |
+| `--debug-report [PATH]` | off | Write environment, binary hash, candidates, rejected xrefs, and timing to JSON |
+| `--keep-project` | off | Keep the temporary Ghidra project for manual inspection (`ghidra` backend) |
 
 ## Troubleshooting
 
-Ghidra analysis is CPU-intensive and may take **2-5 minutes**, especially on the
-first run. The tool now prints a heartbeat every 15 seconds, so a long analysis
-does not look frozen.
-
-For a reproducible support bundle, run:
+For a reproducible diagnostic bundle, run:
 
 ```bash
 python3 flutter_ssl_pinning.py libflutter.so \
   --verbose --debug-report debug.json > debug.log 2>&1
 ```
 
-On Windows `cmd.exe`:
+Attach `debug.log` and `debug.json` to an issue. The JSON report includes OS/Python versions, SHA-256 and size of the binary, architecture, unwind/relocation counts, verified candidates with evidence, rejected xrefs with rejection reasons, and total duration.
 
-```bat
-python flutter_ssl_pinning.py libflutter.so --ghidra-install-dir "G:\ghidra_12.0.4_PUBLIC" --verbose --debug-report debug.json > debug.log 2>&1
-```
-
-Attach `debug.log` and `debug.json` to the issue. The JSON report contains the
-OS/Python/PyGhidra/Ghidra versions, SHA-256 and size of the input, raw
-`ssl_client` matches, Ghidra-defined string matches, xref counts, function count,
-and total duration. This distinguishes installation/analysis failures from a
-Flutter binary whose expected anchor or xref shape has changed.
+If using `--backend ghidra`, note that Ghidra analysis is CPU-intensive and may take **2-5 minutes** on the first run; a heartbeat is printed every 15 seconds.
 
 ## Output files
 
 | File | Tool | Mechanism |
 |---|---|---|
-| `flutter_ssl_pinning.js` | Frida | `Interceptor.attach` + `retval.replace(ptr(1))` |
-| `flutter_ssl_pinning.lua` | Renef | `Memory.patch` (MOV X0, #1 ; RET) |
+| `flutter_ssl_pinning.js` | Frida | `Interceptor.attach` on numeric RVA (+1 for ARM32 Thumb) + `retval.replace(ptr(1))` |
+| `flutter_ssl_pinning.lua` | Renef | Architecture-aware `Memory.patch` (`MOV X0, #1 ; RET` on ARM64, `MOVS R0, #1 ; BX LR` on Thumb-2, `MOV EAX, 1 ; RET` on x86_64) |
 
 See the [`example/`](example/) directory for sample generated output.
 
@@ -85,14 +71,13 @@ See the [`example/`](example/) directory for sample generated output.
 
 | Target | Status |
 |---|---|
-| Google Flutter `libflutter.so` (arm64-v8a) | ✅ Working |
+| Stripped Google Flutter `libflutter.so` (`arm64-v8a` with LLVM outlining) | ✅ Working |
+| Stripped Google Flutter `libflutter.so` (`armeabi-v7a` Thumb-2) | ✅ Working |
 | Shorebird-patched Flutter builds | ✅ Working |
-| Ghidra 12.x + pyghidra | ✅ Working |
+| Direct `.apk` input | ✅ Working |
 | Frida 17.x and 16.x | ✅ Working |
 | Renef (latest) | ✅ Working |
-
-> Both Google Flutter and Shorebird use the same `libflutter.so` SSL engine.
-> The auto-discovered RVA is identical across build types for the same Flutter engine version.
+| Ghidra 12.x + pyghidra (`--backend ghidra`) | ✅ Working |
 
 ---
 
@@ -122,13 +107,3 @@ specific hosts (Burp-style scope). Single file — nothing else to ship.
 
 This tool is intended for **authorised security research and penetration testing only**.  
 Do not use against apps you do not own or have explicit written permission to test.
-
-
-
-<a href="https://www.star-history.com/?repos=vichhka-git%2Funiversal-flutter-ssl-pinning&type=date&legend=bottom-right">
- <picture>
-   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/image?repos=vichhka-git/universal-flutter-ssl-pinning&type=date&theme=dark&legend=bottom-right" />
-   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/image?repos=vichhka-git/universal-flutter-ssl-pinning&type=date&legend=bottom-right" />
-   <img alt="Star History Chart" src="https://api.star-history.com/image?repos=vichhka-git/universal-flutter-ssl-pinning&type=date&legend=bottom-right" />
- </picture>
-</a>
